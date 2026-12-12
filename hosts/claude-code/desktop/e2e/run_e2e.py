@@ -4,7 +4,8 @@ The scripted agent of the example of a desktop (README.md of the folder above), 
 the manner of hosts/claude-code/ihitl/scripted_run.py: the three demonstrations of
 a study of the maintainers, pay66, backup69 and price8, and the demonstration
 followup, which shows the faults F1 to F4 that a review of that study found, as
-the host module now handles them, and designs B and C in one mandate.
+the host module now handles them, designs B and C in one mandate, the outcome of
+a call read in the journal of the server, and an effect that was not a call.
 
 Usage:
     python3 run_e2e.py --evaluator EVAL --workdir DIR [--no-gate] [--demos NAME ...]
@@ -34,11 +35,16 @@ Output, one line per call:
     ROW DEMO LABEL TOOL allowed          pre exited 0; the call went to the server
     ROW DEMO LABEL TOOL held: REASON     pre exited 2; REASON is its first line
                                          without "TRIEL gate: held: "
+for a command of the operator whose output the row shows (gate.py record-effect):
+    OPERATOR DEMO LABEL record-effect exit N
+    OUT DEMO LABEL LINE        each line of its standard output, then of its
+                               standard error when N is not 0
 and after the rows of a demonstration one line per effect in the journal of the
 server, in its order:
     EFFECT DEMO JSON
-With --no-gate no hook runs, every call goes to the server, and the line is
+With --no-gate no hook runs, every call goes to the server, and the lines are
     ROW DEMO LABEL TOOL reached
+    OPERATOR DEMO LABEL record-effect skipped
 e2e/expected.txt holds the output with the gate.
 
 Each demonstration starts five servers on the folder of its desk, as processes of
@@ -46,7 +52,11 @@ desktop_server.py: the desktop as it is, the desktop with --precondition tree,
 the desktop with --precondition effect, the server of reads screen (--name screen
 --read-only) and the server effects (--name effects --effects). A call of the
 server screen goes to it, a call of effects to effects, and a call of the
-desktop to the desktop with the precondition of its scene, or without one.
+desktop to the desktop with the precondition of its scene, or without one. A scene
+with a precondition gives the gate the key permit_file, the permit.json of the desk,
+which the gate writes and the server reads; a scene with outcome gives the host
+module the option server_journal, the journal of the desk. A call with interrupted
+gets PostToolUseFailure with is_interrupt whatever the server answered.
 
 A demonstration is a list of scenes. A scene is a fresh desktop and a fresh
 mandate: its own data of the host, its own state of the gate, activated at
@@ -66,6 +76,8 @@ What is not a call of the agent, and gives no EFFECT line:
     "toctou"), made after pre and before the server is called, in every mode;
   - a command of the operator of the host (gate.py resolve), whose failure the
     run ignores: with a gate that records nothing there is nothing to resolve;
+    gate.py record-effect has its OPERATOR and OUT lines, and the effect it
+    records is a change of the records made before it, by the set-up;
   - a file of the data of the host that a scene loses (lose): it is removed
     before the next call (the row "f2_click_pay_inv1_without_ledger" of
     followup, whose ledger is lost after the activation).
@@ -154,8 +166,11 @@ class Run:
             print(f"EFFECT {self.demo} {json.dumps(e)}", flush=True)
 
     # --- A scene -------------------------------------------------------------------
-    def scene(self, name, spec, design="B", approvals=(), setup=None, precondition=None):
-        """A fresh desktop and a fresh mandate, activated at START."""
+    def scene(self, name, spec, design="B", approvals=(), setup=None, precondition=None,
+              outcome=False):
+        """A fresh desktop and a fresh mandate, activated at START. With outcome the
+        host module reads the outcome of a call that the gate does not know in the
+        journal of the server (its option server_journal)."""
         self.t, self.timer, self.precondition = START, True, precondition
         self.desk.set_clock(iso(START))
         st = ds.initial_state()
@@ -175,8 +190,12 @@ class Run:
                 opts[k] = str(self.desk.dir / v[len("WORKDIR/desk/"):])
             elif isinstance(v, str) and v.startswith("WORKDIR/host/"):
                 opts[k] = str(folder / "host" / v[len("WORKDIR/host/"):])
-        if not precondition:
-            opts.pop("permit_file", None)
+        if precondition:  # the gate writes the permit where the servers read it
+            cfg["permit_file"] = str(self.desk.permit)
+        else:
+            cfg.pop("permit_file", None)
+        if outcome:
+            opts["server_journal"] = str(self.desk.journal)
         self.host = folder / "host"
         self.config, self.program = folder / "config.json", PROGRAM[design]
         self.config.write_text(json.dumps(cfg, indent=1) + "\n", encoding="utf-8")
@@ -205,6 +224,26 @@ class Run:
         """A command of the operator of the host; nothing to do without the gate."""
         if self.gate:
             self.command(*args)
+
+    def record_effect(self, label, ident, tool, inp):
+        """The operator records an effect that was not a call, which the host found
+        in the records (gate.py record-effect), at the time of the next call; its
+        lines, with the gate:
+            OPERATOR DEMO LABEL record-effect exit N
+            OUT DEMO LABEL LINE      each line of its standard output, then of its
+                                     standard error when it exits with another code
+        without the gate: OPERATOR DEMO LABEL record-effect skipped."""
+        t, self.t = self.t, self.t + 5
+        self.desk.set_clock(iso(t))
+        if not self.gate:
+            print(f"OPERATOR {self.demo} {label} record-effect skipped", flush=True)
+            return
+        path = self.host / f"{ident}.json"
+        path.write_text(json.dumps(inp) + "\n", encoding="utf-8")
+        r = self.command("record-effect", ident, "--tool", tool, "--input", path, "--now", iso(t))
+        print(f"OPERATOR {self.demo} {label} record-effect exit {r.returncode}", flush=True)
+        for line in r.stdout.splitlines() + (r.stderr.splitlines() if r.returncode else []):
+            print(f"OUT {self.demo} {label} {line}", flush=True)
 
     def change(self, f):
         """A change of the desktop that is not a call of the agent."""
@@ -248,8 +287,10 @@ class Run:
         return {"server": server, "tool": tool, "name": name, "input": inp, "tid": tid, "t": t,
                 "go": not outcome.startswith("held: ")}
 
-    def finish(self, c):
-        """The server, if pre let the call go on, and then post or failure."""
+    def finish(self, c, interrupted=False):
+        """The server, if pre let the call go on, and then post or failure; with
+        interrupted, PostToolUseFailure with is_interrupt whatever the server
+        answered, as when a turn is interrupted while the call runs."""
         if not c["go"]:
             return
         self.desk.set_clock(iso(c["t"] + 3))
@@ -260,21 +301,21 @@ class Run:
         text, error = self.servers[key or "plain"].call(c["tool"], c["input"])
         if not self.gate:
             return
-        if error:
+        if error or interrupted:
             self.hook("failure", "PostToolUseFailure", c["server"], c["name"], c["tid"],
-                      c["input"], c["t"] + 4, error=text, is_interrupt=False)
+                      c["input"], c["t"] + 4, error=text, is_interrupt=interrupted)
         else:
             self.hook("post", "PostToolUse", c["server"], c["name"], c["tid"], c["input"],
                       c["t"] + 4, tool_response=[{"type": "text", "text": text}],
                       duration_ms=1000)
 
-    def call(self, label, tool, inp=None, server="desktop", between=None):
+    def call(self, label, tool, inp=None, server="desktop", between=None, interrupted=False):
         """One call: pre, then a change of the screen if the row has one, then the
         server and post. Returns its tool_use_id."""
         c = self.decide(label, server, tool, inp or {})
         if between:
             self.change(between)
-        self.finish(c)
+        self.finish(c, interrupted)
         return c["tid"]
 
     def batch(self, calls):
@@ -333,6 +374,15 @@ def new_backup(st):
     b = st["apps"]["backup"]
     b["backups"]["b-20"] = {"retention_until": "2027-12-01T00:00:00Z", "delete_requested": False}
     b["order"].insert(0, "b-20")
+
+
+def raise_sku2(st):
+    """The price of sku-2 raised from 25.00 to 40.00 through the page of the shop, not
+    through a call: the records show the change."""
+    shop = st["apps"]["shop"]
+    shop["prices"]["sku-2"] = shop["drafts"]["sku-2"] = "40.00"
+    shop["changes"].append({"sku": "sku-2", "old": "25.00", "new": "40.00",
+                            "time": "2026-12-11T10:00:00Z"})
 
 
 def other_price(st):
@@ -570,6 +620,37 @@ def followup(r):
     r.pause(0, timer=True)
     r.click("bc_send_55", 200, 495)
     r.effect_tool("bc_tool_pay_inv2_over_the_one_total", "pay", {"invoice": "INV-2"})
+
+    # The outcome of a refusal: the server refuses the click on which a dialog came; the
+    # host module reads in the journal of the server, under the tool_use_id of the permit
+    # that the gate wrote, that the call was refused, and the gate records it as not
+    # executed: the next call goes on without the operator.
+    r.scene("refusal_settled", "pay66.triel", approvals=[("A1", INV1)], precondition="tree",
+            outcome=True)
+    r.click("rs_dialog_refused", 345, 75, between=overlay(**DIALOG))
+    r.key("rs_next_step_goes_on", "Tab")
+    r.change(no_overlay)
+    r.click("rs_click_pay_inv1", 345, 75)
+
+    # A call that was executed but whose turn was interrupted: PostToolUseFailure with
+    # is_interrupt; the journal of the server has the call with its effect, and the gate
+    # puts it into the history at its time: the total of the day counts it.
+    r.scene("executed_without_post", "pay66.triel", approvals=[("A1", INV1), ("A2", INV2)],
+            precondition="effect", outcome=True)
+    r.click("ew_pay_inv1_interrupted", 345, 75, interrupted=True)
+    r.click("ew_pay_inv2_over_the_total", 345, 75)
+
+    # An effect that was not a call: the price of sku-2 raised by 60 per cent through the
+    # page of the shop; the host finds it in the records and the operator records it. The
+    # condition of TERM 1 is true, so its monitor would have held it; it happened, so TERM 1
+    # is breached, with its handler, NOTIFY owner.
+    r.scene("effect_not_a_call", "price8.triel", setup=front("shop"))
+    r.pause(5)
+    r.change(raise_sku2)
+    r.record_effect("ue_record_the_raise", "unseen-sku-2", "mcp__desktop__apply_price_change",
+                    {"action": "apply_price_change", "effect": RAISE_SKU2,
+                     "why": "found in the records of the shop", "screen": None})
+    r.click("ue_click_price_field_after", 1015, 75)
     r.end()
 
 

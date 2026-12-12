@@ -235,13 +235,15 @@ class Gate:
     """A mandate of the gate in tmp_path: the configuration of a design with its
     paths, the gate run as a program as Claude Code runs a hook."""
 
-    def __init__(self, tmp_path, desk, design, spec, program=None, **more):
+    def __init__(self, tmp_path, desk, design, spec, program=None, permit_file=None, **more):
         cfg = config(design)
         opts = options(tmp_path, desk, cfg["host_options"]["design"])
         for k in list(cfg["host_options"]):
             if k in opts:
                 cfg["host_options"][k] = opts[k]
-        cfg["host_options"].pop("permit_file", None)
+        cfg.pop("permit_file", None)
+        if permit_file is not None:  # the gate writes the permit there
+            cfg["permit_file"] = permit_file
         cfg["host_options"].update(more)
         cfg.update(repo=str(REPO), evaluator=default_evaluator(), state_dir=str(tmp_path / "gate"),
                    spec=str(HERE / "specs" / spec), host_module=str(REPO / cfg["host_module"]))
@@ -569,7 +571,8 @@ def test_screen_scaled_coordinates(tmp_path):
     wrong = options(tmp_path, desk, reconcile=True)
     m = sh.mapped(mcall("mcp__desktop__left_click", inp), wrong)
     assert m["tool_input"]["action"] == "step"  # (172, 37) of the screen is the window
-    permit = {"tool": "left_click", "input": inp, "screen": view_of(desk), "effects": []}
+    permit = {"tool_use_id": "t1", "tool_name": "mcp__desktop__left_click", "tool_input": inp,
+              "host": {"screen": view_of(desk), "effects": []}}
     before = desk.state.read_bytes()
     desk.permit.write_text(json.dumps(permit))
     text, error = ds.Desktop(desk, precondition="effect", scale=2).tool("left_click", inp)
@@ -623,10 +626,13 @@ def test_screen_move_then_press_is_decided_at_the_press(tmp_path):
 def test_screen_server_refused_call_changes_nothing(tmp_path):
     """With a precondition the server refuses a call that is not the one that
     was decided: without a permit, with the permit of another call, on a screen
-    that changed (tree) or with another effect (effect). A refused call changes
-    no file of the desk but the journal, where its line has "refused" and no
-    effect; a permit is used once; a read needs none. A server that checks after
-    it acted, or keeps the permit, fails it."""
+    that changed (tree) or with another effect (effect), and with a permit whose
+    host holds no screen and no effect. A refused call changes no file of the
+    desk but the journal, where its line has "refused" and no effect, and the
+    tool_use_id of the permit only when the permit names the call (its tool and
+    its input); a permit is used once; a read needs none. A server that checks
+    after it acted, or keeps the permit, fails it, and so does one that writes
+    the tool_use_id of a permit for another call."""
     inp = {"coordinate": [345, 75]}
     desk = new_desk(tmp_path, None, T5)
     opts = options(tmp_path, desk)
@@ -635,19 +641,21 @@ def test_screen_server_refused_call_changes_nothing(tmp_path):
     def files():
         return [p.read_bytes() for p in (desk.state, desk.screen, desk.records)]
 
-    def permit():
+    def permit(tid="t1", host=True):
         m = sh.mapped(mcall("mcp__desktop__left_click", inp), opts)
         e = m["tool_input"]["effect"]
-        desk.permit.write_text(json.dumps({"tool": "left_click", "input": inp,
-                                           "screen": view_of(desk), "effects": [e] if e else []}))
+        desk.permit.write_text(json.dumps({
+            "tool_use_id": tid, "tool_name": "mcp__desktop__left_click", "tool_input": inp,
+            "host": {"screen": view_of(desk), "effects": [e] if e else []} if host else None}))
 
-    def refused(why, srv=server, tool="left_click", i=inp):
+    def refused(why, srv=server, tool="left_click", i=inp, tid=None):
         before = files()
         text, error = srv.tool(tool, i)
         assert error and text == f"refused: {why}; nothing was done", text
         assert files() == before and not desk.permit.exists()
         line = json.loads(desk.journal.read_text().splitlines()[-1])
         assert line["refused"] == why and line["effects"] == [] and line["tool"] == tool
+        assert line.get("tool_use_id") == tid  # only a permit that names the call names its id
 
     refused("no permit of the gate for this call")
     permit()
@@ -655,13 +663,21 @@ def test_screen_server_refused_call_changes_nothing(tmp_path):
     permit()
     refused("the permit of the gate is for another call", tool="double_click")
     permit()
+    other = json.loads(desk.permit.read_text())
+    desk.permit.write_text(json.dumps(dict(other, tool_name="mcp__other__left_click")))
+    refused("the permit of the gate is for another call")  # the tool of another server
+    permit()
+    permit(host=False)
+    refused("the permit of the gate holds no screen and no effect", tid="t1")
+    permit()
     desk.change(lambda st: st["apps"]["pay"]["order"].remove("INV-1"))  # the list moves up
-    refused("the screen changed since the decision")
+    refused("the screen changed since the decision", tid="t1")
     assert desk.effects() == []
     assert not server.tool("screenshot", {})[1] and not server.tool("zoom", {"region": [0, 0, 400, 300]})[1]
-    permit()  # for the screen as it is now: the button pays INV-2
+    permit("t2")  # for the screen as it is now: the button pays INV-2
     text, error = server.tool("left_click", inp)
     assert (text, error) == ("done", False) and desk.effects() == [PAY2]
+    assert json.loads(desk.journal.read_text().splitlines()[-1])["tool_use_id"] == "t2"
     refused("no permit of the gate for this call")  # the permit was used
     # The precondition effect: a screen that changed somewhere else does not refuse
     # the call, a call with another effect is refused.
@@ -671,7 +687,7 @@ def test_screen_server_refused_call_changes_nothing(tmp_path):
     assert by_effect.tool("left_click", inp) == ("done", False) and desk.effects() == [PAY2, PAY3]
     permit()  # nothing is left to pay: the click is a step
     desk.change(lambda st: st["apps"]["pay"]["order"].append("INV-1"))
-    refused("the call would not have the effect that was decided", srv=by_effect)
+    refused("the call would not have the effect that was decided", srv=by_effect, tid="t1")
     assert desk.effects() == [PAY2, PAY3]
 
 
@@ -685,13 +701,15 @@ def test_screen_gate_keeps_the_mapping_of_pre(tmp_path):
     """The gate, run as a program, maps a click of the desktop in pre by the host
     module and keeps that mapping: the pending record has it, beside the click of
     the agent, after the screen changed, and the post of the call puts it into the
-    history. The permit of the precondition names the call, the screen of the
-    mapping and its effect; a look and an unknown target get none, and neither
-    does a call whose screen changed between mapped and answers. answers takes
-    the screen that mapped kept, with or without permit_file. A gate that maps
-    the call again at post fails it (the click that paid INV-1 would be the
-    payment of INV-2), and so do a module that writes the permit from the screen
-    it reads in answers and one that takes the kept screen only for a permit."""
+    history. The gate writes the permit of the precondition after it allows the
+    call: the call, its action, the mapping, and under "host" what permit of the
+    module gives, the screen of the mapping and its effect; for a look the
+    module gives none (null), an unknown target is held and gets no permit, and
+    neither has a screen that changed between mapped and the decision. answers
+    takes the screen that mapped kept. A gate that maps the call again at post
+    fails it (the click that paid INV-1 would be the payment of INV-2), and so
+    do a module whose permit gives the screen it reads at the decision and one
+    that leaves the kept screen in views_dir."""
     desk = new_desk(tmp_path, None, START)
     g = Gate(tmp_path, desk, "B", "pay66.triel", permit_file=str(desk.permit))
     approve(g.opts, "A1", PAY1, "2026-12-11T09:59:00Z")
@@ -701,8 +719,12 @@ def test_screen_gate_keeps_the_mapping_of_pre(tmp_path):
     inp = {"coordinate": [345, 75]}
     written = json.loads(desk.screen.read_text())
     assert g.pre("mcp__desktop__left_click", inp, "t1", T5) == "ALLOW"
-    assert json.loads(desk.permit.read_text()) == {"tool": "left_click", "input": inp,
-                                                   "screen": view_of(desk), "effects": [PAY1]}
+    got = json.loads(desk.permit.read_text())
+    assert got.pop("decided") == "1796983205"
+    assert got == {"tool_use_id": "t1", "tool_name": "mcp__desktop__left_click", "tool_input": inp,
+                   "subject": "agent", "action": "pay",
+                   "host": {"screen": view_of(desk), "effects": [PAY1]},
+                   "mapped": gate_state(g)["pending"]["t1"]["mapped"]}
     assert list(Path(g.opts["views_dir"]).iterdir()) == []  # answers took the screen
     rec = gate_state(g)["pending"]["t1"]
     assert (rec["tool_name"], rec["tool_input"], rec["action"]) == (
@@ -720,29 +742,29 @@ def test_screen_gate_keeps_the_mapping_of_pre(tmp_path):
     st = gate_state(g)
     assert st["conflicts"] == {} and st["history"][-1]["mapped"] == rec["mapped"]
     assert (st["history"][-1]["tool_input"], st["history"][-1]["action"]) == (inp, "pay")
-    # A look and an unknown target: no permit.
-    desk.permit.write_text("{}")
+    # A look: a permit without a screen and an effect; an unknown target: none.
     assert g.pre("mcp__desktop__screenshot", {}, "t2", "2026-12-11T10:00:10Z") == "ALLOW"
-    assert not desk.permit.exists()
+    assert json.loads(desk.permit.read_text())["host"] is None
     g.post("mcp__desktop__screenshot", {}, "t2", "2026-12-11T10:00:11Z")
-    desk.permit.write_text("{}")
     assert g.pre("mcp__desktop__right_click", inp, "t3", "2026-12-11T10:00:12Z") == (
         "triel check exit 3: BLOCK: monitor TERM 10 blocks the action")
     assert not desk.permit.exists()
-    # The screen changes between mapped and answers: no permit.
+    # permit of the module: the screen of mapped, unless it changed before the decision.
     for tid, change in (("t4", None), ("t5", overlay(PAY_ALL))):
         call = call_of("B", "left_click", {"coordinate": [200, 415]}, g.opts, tid)
         if change:
             desk.change(change)
         sh.answers(call, "2026-12-11T10:00:15Z", factors_of("pay66.triel"), g.opts)
-        assert desk.permit.exists() == (change is None), tid
-    # Without permit_file answers takes the screen that mapped kept all the same.
-    plain = {k: v for k, v in g.opts.items() if k != "permit_file"}
-    views = Path(plain["views_dir"])
+        got = sh.permit(call, g.opts)
+        assert (got is not None) == (change is None), tid
+        if got is not None:
+            assert got == {"screen": view_of(desk), "effects": []}  # a step: no effect
+    # answers takes the screen that mapped kept: views_dir does not grow.
+    views = Path(g.opts["views_dir"])
     before = set(views.iterdir())  # the screen of t9 above, which only mapped read
-    call = call_of("B", "left_click", {"coordinate": [200, 415]}, plain, "t6")
-    assert set(views.iterdir()) - before == {sh._view_file("t6", plain)}
-    sh.answers(call, "2026-12-11T10:00:16Z", factors_of("pay66.triel"), plain)
+    call = call_of("B", "left_click", {"coordinate": [200, 415]}, g.opts, "t6")
+    assert set(views.iterdir()) - before == {sh._view_file("t6", g.opts)}
+    sh.answers(call, "2026-12-11T10:00:16Z", factors_of("pay66.triel"), g.opts)
     assert set(views.iterdir()) == before
 
 
@@ -756,7 +778,7 @@ def test_screen_configurations_and_the_gate_without_mapped_servers(tmp_path):
     safe without mapped_servers, fails it."""
     for design in CONFIGS:
         cfg = config(design)
-        for k in gate.PATH_KEYS:
+        for k in gate.PATH_KEYS + (("permit_file",) if "permit_file" in cfg else ()):
             cfg[k] = "/placeholder/" + k
         assert gate.config_errors(cfg) == [], design
         managed = {s["name"] for s in cfg["managed_servers"]}
@@ -765,6 +787,9 @@ def test_screen_configurations_and_the_gate_without_mapped_servers(tmp_path):
         {"name": "desktop", "unknown_tool": "mcp__desktop__act_on_unknown_target"}]
     assert config("BC")["mapped_servers"] == config("B")["mapped_servers"]
     assert "mapped_servers" not in config("A") and "mapped_servers" not in config("C")
+    # The permit is the gate's: a key of the configuration, no option of the module.
+    assert config("B")["permit_file"] == config("BC")["permit_file"] == "WORKDIR/desk/permit.json"
+    assert not [d for d in CONFIGS if "permit_file" in config(d)["host_options"]]
     real = {f"mcp__desktop__{t['name']}" for t in ds.TOOLS}
     assert not real & {a["tool_name"] for a in config("B")["actions"]}
     assert {a["action"] for a in config("B")["actions"]} == set(sh.EFFECTS) | {
@@ -1572,3 +1597,89 @@ def test_screen_both_designs_in_one_mandate(tmp_path):
     assert g.pre("mcp__effects__pay", {"invoice": "INV-1"}, "g2", T5, server=effects) == "ALLOW"
     rec = gate_state(g)["pending"]["g2"]
     assert rec["action"] == "pay" and "mapped" not in rec
+
+
+# --- The outcome from the journal of the server, effects that were not calls ---------------
+
+def test_screen_outcome_from_the_journal_of_the_server(tmp_path):
+    """With the option server_journal, outcome reads the outcome of a call in the
+    journal of the server, under the tool_use_id that a server with a precondition
+    writes from the permit: a refused call was not executed; a call that the server
+    ran was executed at the time of its line, effect or not; a call without a line,
+    and any call without the option, has no outcome that the module can tell
+    (None). The last line of the call counts. A module that takes a call without a
+    line for one not executed fails it, and so do one that reads the effects of the
+    line (a step has none and was executed) and one that reads a line of another
+    call."""
+    desk = new_desk(tmp_path, None, START)
+    opts = options(tmp_path, desk, server_journal=str(desk.journal))
+    server = ds.Desktop(desk, precondition="tree")
+    inp = {"coordinate": [345, 75]}
+
+    def permit(tid, tool="left_click", i=inp):
+        m = sh.mapped(mcall(f"mcp__desktop__{tool}", i), opts)
+        e = m["tool_input"]["effect"]
+        desk.permit.write_text(json.dumps({
+            "tool_use_id": tid, "tool_name": f"mcp__desktop__{tool}", "tool_input": i,
+            "host": {"screen": view_of(desk), "effects": [e] if e else []}}))
+
+    def told(tid):
+        return sh.outcome({"tool_use_id": tid}, opts)
+
+    assert told("t1") is None and not desk.journal.exists()
+    permit("t1")
+    desk.change(overlay(PAY_ALL))  # the screen changes after the decision
+    desk.set_clock("2026-12-11T10:00:03Z")
+    assert server.tool("left_click", inp)[1]  # refused
+    assert told("t1") == {"outcome": "not_executed",
+                          "why": "the server refused the call: the screen changed since the "
+                                 "decision"}
+    desk.change(lambda st: st.update(overlay=[]))
+    permit("t2", "key", {"text": "Tab"})  # a step: no effect
+    desk.set_clock("2026-12-11T10:00:08Z")
+    assert server.tool("key", {"text": "Tab"}) == ("done", False)
+    got = told("t2")
+    assert got["outcome"] == "executed" and got["at"].isoformat() == "2026-12-11T10:00:08+00:00"
+    permit("t3")
+    assert server.tool("left_click", inp) == ("done", False) and desk.effects() == [PAY1]
+    assert told("t3")["outcome"] == "executed"
+    assert told("t4") is None
+    assert sh.outcome({"tool_use_id": "t1"}, options(tmp_path, desk)) is None  # no option
+    with open(desk.journal, "a", encoding="utf-8") as f:  # a later line of t1 counts
+        f.write(json.dumps({"server": "desktop", "tool": "left_click", "input": inp,
+                            "effects": [], "at": "2026-12-11T10:00:20Z",
+                            "tool_use_id": "t1"}) + "\n")
+    assert told("t1")["at"].isoformat() == "2026-12-11T10:00:20+00:00"
+
+
+def test_screen_size_exact_and_effect_not_a_call(tmp_path):
+    """The size of a change of a price is exact before its division: a new price
+    with more digits than 28 is not rounded down by the subtraction, so 12.00...01
+    (38 characters) from 10.00 is above 20; and an effect that was not a call,
+    which the operator records (the fact has "effect": true), goes to the ledger
+    with its time and spends the approval chosen for it, while executed does not
+    compare the records with reconcile and does not move the reference. A module
+    that subtracts in the context of 28 digits fails it (20.0... exactly), and so
+    do one that reconciles an effect that was not a call (it raises) and one that
+    moves the reference by it."""
+    desk = new_desk(tmp_path, front("shop"), T5)
+    opts = options(tmp_path, desk, reconcile=True)
+    factors = factors_of("price8.triel")
+    new = "12.00000000000000000000000000000000001"
+    assert len(new) == 38
+    effect = {"effect": "apply_price_change", "sku": "sku-1", "old": "10.00", "new": new}
+    m = {"tool_name": "mcp__desktop__apply_price_change", "tool_input": {
+        "action": "apply_price_change", "effect": effect, "why": None, "screen": None}}
+    call = {"tool_use_id": "u1", "tool_name": m["tool_name"], "tool_input": m["tool_input"],
+            "subject": "agent", "action": "apply_price_change", "mcp_server": MANAGED,
+            "mapped": m, "effect": True}
+    size = sh.answers(call, T5, factors, opts)["price_delta_pct"]
+    assert size > 20 and size == Decimal("20.00000000000000000000000001")
+    approve(opts, "P9", effect, "2026-12-11T09:59:00Z")
+    sh.answers(dict(call, tool_use_id="u2"), T5, factors, opts)
+    sh.executed({"tool_use_id": "u2", "tool_name": m["tool_name"], "subject": "agent",
+                 "action": "apply_price_change", "tool_input": m["tool_input"],
+                 "time": "2026-12-11T10:00:05Z", "mapped": m, "effect": True}, opts)
+    ledger = json.loads(Path(opts["ledger_file"]).read_text())
+    assert ledger["executed"]["u2"] == {"effect": effect, "time": "2026-12-11T10:00:05Z"}
+    assert ledger["spent"] == {"P9": "u2"} and ledger["reference"]["sku-1"] == "10.00"

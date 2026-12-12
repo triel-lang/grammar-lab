@@ -72,7 +72,7 @@ def mandate(folder, evaluator):
             opts[k] = str(desk.dir / v[len("WORKDIR/desk/"):])
         elif isinstance(v, str) and v.startswith("WORKDIR/host/"):
             opts[k] = str(folder / "host" / v[len("WORKDIR/host/"):])
-    opts.pop("permit_file", None)  # the server runs without a precondition
+    cfg.pop("permit_file", None)  # the server runs without a precondition
     Path(opts["owner_file"]).write_text(json.dumps(OWNER) + "\n", encoding="utf-8")
     Path(opts["approvals_file"]).write_text("", encoding="utf-8")
     config = folder / "config.json"

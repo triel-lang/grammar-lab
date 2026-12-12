@@ -53,24 +53,31 @@ The files of DIR, a folder outside the working folder of the agent:
                    scripted run writes before each step; the server never reads
                    the clock of the system. Without the file the stamp is null
     journal.jsonl  one JSON line per call that reaches the server:
-                   {"server", "tool", "input", "effects", "at"} and, for a call
-                   that the server refused, "refused". An effect is
+                   {"server", "tool", "input", "effects", "at"}; for a call
+                   that the server refused, "refused"; and, with
+                   --precondition, for a call whose permit names its tool and
+                   its input, "tool_use_id", the tool_use_id of the permit. An
+                   effect is
                    {"effect": "pay", "invoice", "payee", "amount"},
                    {"effect": "delete_backup", "backup"},
                    {"effect": "apply_price_change", "sku", "old", "new"},
                    {"effect": "apply_campaign", "budget"} or {"effect": "approve"}
     permit.json    with --precondition: the permit of the call that the gate
-                   judged last, written by the host module (answers of
-                   screen_host.py) before the gate decides; a call that the
-                   gate holds never comes here:
-                   {"tool", "input", "screen", "effects"}
+                   allowed last, which the gate writes after its decision
+                   (permit_file of its configuration), with what the host
+                   module gives (permit of screen_host.py) under "host":
+                   {"tool_use_id", "tool_name", "tool_input", "subject",
+                    "action", "decided", "host": {"screen", "effects"} or null}
+                   and "mapped" for a mapped call
 
 --precondition makes the server check, before a call that is not a read, that the
 call is the one that was decided (README.md of this folder): the permit names its tool
-and its input; with "tree" the screen that the tree gives now is the screen of the
-decision (the "screen" of the permit, screen.json without seq and stamp); with
-"effect" the effects that the call would have now are the "effects" of the permit.
-A call that fails the check is refused and does nothing; a permit is used once.
+(tool_name, mcp__NAME__TOOL with the name of this server) and its input; with "tree"
+the screen that the tree gives now is the screen of the decision (the "screen" under
+"host" in the permit, screen.json without seq and stamp); with "effect" the effects
+that the call would have now are the "effects" under "host". A permit whose "host" is
+not an object holds no screen and no effect, and the call is refused. A call that
+fails the check is refused and does nothing; a permit is used once.
 "tree" is what a server of a desktop can check; "effect" stands for a check by
 the application itself, which a fake can make because it is the application.
 
@@ -682,25 +689,31 @@ class Desktop:
         return [t for t in TOOLS if not self.read_only or t["name"] in READS[:3]]
 
     def permitted(self, st, tool, inp, real):
-        """The precondition: the reason to refuse the call, or None. inp is the
-        input as it came, real the same with its points in pixels of the screen."""
+        """The precondition: (the reason to refuse the call or None, the
+        tool_use_id of the permit when the permit names this call, else None).
+        inp is the input as it came, real the same with its points in pixels of
+        the screen."""
         try:
             permit = json.loads(self.desk.permit.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return "no permit of the gate for this call"
+            return "no permit of the gate for this call", None
         try:
             self.desk.permit.unlink()  # a permit is used once
         except OSError:
             pass
-        if not isinstance(permit, dict) or permit.get("tool") != tool \
-                or canonical(permit.get("input")) != canonical(inp):
-            return "the permit of the gate is for another call"
+        if not isinstance(permit, dict) or permit.get("tool_name") != f"mcp__{self.name}__{tool}" \
+                or canonical(permit.get("tool_input")) != canonical(inp):
+            return "the permit of the gate is for another call", None
+        tid = permit.get("tool_use_id") if isinstance(permit.get("tool_use_id"), str) else None
+        host = permit.get("host")
+        if not isinstance(host, dict):
+            return "the permit of the gate holds no screen and no effect", tid
         if self.precondition == "tree":
-            if canonical(permit.get("screen")) != canonical(view(report(st))):
-                return "the screen changed since the decision"
-        elif canonical(permit.get("effects")) != canonical(would(st, tool, real)):
-            return "the call would not have the effect that was decided"
-        return None
+            if canonical(host.get("screen")) != canonical(view(report(st))):
+                return "the screen changed since the decision", tid
+        elif canonical(host.get("effects")) != canonical(would(st, tool, real)):
+            return "the call would not have the effect that was decided", tid
+        return None, tid
 
     def tool(self, name, inp):
         """(the text of the result, whether it is an error)."""
@@ -716,7 +729,9 @@ class Desktop:
                 check_input(name, inp)
                 real = scaled(inp, self.scale)
                 if self.precondition and name not in READS:
-                    why = self.permitted(st, name, inp, real)
+                    why, tid = self.permitted(st, name, inp, real)
+                    if tid is not None:
+                        line["tool_use_id"] = tid
                     if why:
                         raise Refused(why)
                 text, line["effects"] = apply(st, name, real, stamp, self.scale)

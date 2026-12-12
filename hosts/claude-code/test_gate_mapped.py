@@ -780,3 +780,355 @@ def test_gate_mapped_only_tools_of_the_server(tmp_path):
                                           "(its tools are named mcp__desktop__...)")
     assert x.calls("mapped") == []
     assert x.state()["pending"] == {}
+
+
+# --- The outcome told by the host module, the permit, effects that were not calls -------
+
+# MAPPER with outcome and permit, each driven by a file of options: "outcome" holds
+# {"kind": ...}, "permit" holds {"host": X} or {"raise": true}. Both change what they
+# are given, so that a gate that gives them anything but a copy is seen.
+TELLER = MAPPER + '''
+
+def outcome(fact, options):
+    note(options, "outcome", fact)
+    fact["tool_input"]["changed_by_outcome"] = True
+    try:
+        plan = read(options["outcome"])
+    except OSError:
+        return None
+    kind = plan.get("kind")
+    if kind == "raise":
+        raise ValueError("the records cannot be read")
+    if kind == "not":
+        return {"outcome": "not_executed", "why": "the server refused it"}
+    if kind in ("executed", "naive"):
+        from datetime import datetime
+        at = datetime.fromisoformat(plan["at"].replace("Z", "+00:00"))
+        return {"outcome": "executed", "at": at if kind == "executed" else at.replace(tzinfo=None)}
+    if kind == "other":
+        return {"outcome": "maybe"}
+    if kind == "exit":
+        raise SystemExit(0)
+    if kind == "badwhy":
+        return {"outcome": "not_executed", "why": 5}
+    return None
+
+
+def permit(call, options):
+    note(options, "permit", call)
+    call["tool_input"]["changed_by_permit"] = True
+    plan = read(options["permit"])
+    if plan.get("raise"):
+        raise ValueError("no screen")
+    if plan.get("set"):
+        return {"ids": {1}}
+    return plan["host"]
+'''
+
+
+def teller(tmp, permit_file=False, **kw):
+    x = Desk(tmp, module=TELLER, **kw)
+    x.options["outcome"] = str(tmp / "outcome.json")
+    x.options["permit"] = str(tmp / "permit_plan.json")
+    (tmp / "permit_plan.json").write_text(json.dumps({"host": {"screen": "S", "effects": []}}))
+    if permit_file:
+        x.config["permit_file"] = str(tmp / "desk" / "permit.json")
+        (tmp / "desk").mkdir()
+    x.write_config()
+    x.activate()
+    return x
+
+
+def tell(x, **plan):
+    (x.tmp / "outcome.json").write_text(json.dumps(plan), encoding="utf-8")
+
+
+def test_gate_outcome_not_executed_by_the_host_module(tmp_path):
+    """A failure of a tool that is not atomic leaves the outcome of the call unknown;
+    the gate then asks outcome(fact, options) of the host module, with a copy of
+    the call, its decision and the reason, and a call that the module says was not
+    executed is recorded as not executed, with the reason of the module: the next
+    call is decided, without the operator. The journal has the line unknown and then
+    not executed. A gate that does not ask fails it (the next call is held), and so
+    do one that records not executed when the module answers None, and one that
+    gives the module the input of the record itself."""
+    x = teller(tmp_path)
+    tell(x)  # None: the module does not know
+    x.plan(PAY_AT)
+    x.answer({"approved": True})
+    assert x.pre(CLICK, "t1", at(0)) == (0, "")
+    ok(x.failure(CLICK, "t1", at(2)))
+    assert set(x.state()["unknown"]) == {"t1"} and x.state()["not_executed"] == {}
+    tell(x, kind="not")
+    x.plan(STEP_AT)
+    assert x.pre(CLICK, "t2", at(5)) == (0, "")  # asked again at pre, and settled
+    st = x.state()
+    assert st["unknown"] == {} and st["not_executed"]["t1"]["why"] == (
+        "the host module: the server refused it")
+    assert st["not_executed"]["t1"]["tool_input"] == POINT  # the copy was changed, not the record
+    facts = [c["x"] for c in x.calls("outcome")]
+    assert [f["tool_use_id"] for f in facts] == ["t1", "t1"]
+    assert facts[0]["why"] == ("PostToolUseFailure of a tool that the configuration does not "
+                               "declare atomic") and facts[0]["mapped"] == PAY_AT
+    events = [(e["event"], e.get("tool_use_id")) for e in x.log()]
+    assert events.index(("unknown", "t1")) < events.index(("not executed", "t1"))
+
+
+def test_gate_outcome_executed_at_its_time(tmp_path):
+    """An interrupted call (PostToolUseFailure with is_interrupt) is unknown; the host
+    module says it was executed at a time: a time not earlier than the decision and
+    not later than the host clock puts it into the history at that time, and
+    executed gets the fact; a time before the decision, one after the host clock, a
+    naive datetime, another answer, a why that is not a text and an exception,
+    SystemExit included, leave it unknown with a line outcome not taken. A reason that the module is not asked for, a PostToolUse with
+    another input, is never settled by it. A gate that takes any time fails it, and
+    so do one that takes an answer it does not know and one that asks for an
+    unknown call of another input."""
+    x = teller(tmp_path)
+    x.plan(PAY_AT)
+    tid = "t1"
+    tell(x, kind="executed", at=at(-1))  # before the decision at at(0)
+    assert x.pre(CLICK, tid, at(0)) == (0, "")
+    ok(x.failure(CLICK, tid, at(3), is_interrupt=True))
+    st = x.state()
+    assert set(st["unknown"]) == {tid} and st["unknown"][tid]["why"] == (
+        "PostToolUseFailure with is_interrupt")
+    for kind, when in (("executed", at(30)), ("naive", at(1)), ("other", None), ("exit", None),
+                       ("badwhy", None), ("raise", None)):
+        tell(x, kind=kind, at=when)
+        code, why = x.pre(CLICK, "tx", at(4))
+        assert code == 2 and why.startswith(held(f"the outcome of the call {tid} is unknown")), why
+    nots = [e["why"] for e in x.log() if e["event"] == "outcome not taken"]
+    assert len(nots) == 7 and "not between the decision and the host clock" in nots[0]
+    assert "the host module raised SystemExit" in nots[4]
+    assert "the host module raised ValueError: the records cannot be read" == nots[-1]
+    tell(x, kind="executed", at=at(1))
+    x.plan(STEP_AT)
+    assert x.pre(CLICK, "t2", at(5)) == (0, "")
+    h = x.history(tid)
+    assert h["executed"] == "1794561001" and h["tool_input"] == POINT
+    assert [c["x"]["tool_use_id"] for c in x.calls("executed")] == [tid]
+    # Another input at PostToolUse: unknown, and the module is not asked.
+    ok(x.post(CLICK, "t2", at(6), tool_input={"action": "left_click", "coordinate": [1, 1]}))
+    asked = len(x.calls("outcome"))
+    tell(x, kind="not")
+    code, why = x.pre(CLICK, "t3", at(7))
+    assert code == 2 and "the input of PostToolUse differs" in why
+    assert len(x.calls("outcome")) == asked
+
+
+def test_gate_outcome_after_the_time_of_a_pending_call(tmp_path):
+    """A pending call without an event within pending_timeout_seconds becomes unknown
+    at the next pre, which asks the host module; a module without outcome is never
+    asked and the call stays unknown until the operator. A gate that asks only at a
+    failure fails it."""
+    x = teller(tmp_path)
+    x.plan(PAY_AT)
+    assert x.pre(CLICK, "t1", at(0)) == (0, "")
+    tell(x, kind="not")
+    x.plan(STEP_AT)
+    assert x.pre(CLICK, "t2", "2026-11-13T09:30:00Z") == (0, "")
+    assert x.state()["not_executed"]["t1"]["why"] == "the host module: the server refused it"
+    y = desk(tmp_path / "plain")  # MAPPER: no function outcome
+    y.plan(PAY_AT)
+    assert y.pre(CLICK, "t1", at(0)) == (0, "")
+    ok(y.failure(CLICK, "t1", at(2)))
+    code, why = y.pre(CLICK, "t2", at(5))
+    assert code == 2 and why.startswith(held("the outcome of the call t1 is unknown"))
+
+
+def test_gate_writes_the_permit(tmp_path):
+    """With permit_file the gate writes the permit of a call that it allows, before
+    its pending record: the call, its action, the time of the decision, the mapping
+    and under "host" what permit(call, options) of the module gives, from a copy of
+    the call. A held call gets none; the permit of a call that is pending stays at a
+    second pre (a batch), and goes with the event that gives the call its outcome. A
+    permit that the module cannot give (an exception, a value that JSON cannot
+    write) holds the call, with no file and no pending record. Without permit_file
+    nothing is written and the module is not asked. A repeated PreToolUse of a
+    pending call that is held removes its record and its permit. A gate that
+    removes the permit of a pending call fails it, and so do one that lets the
+    call go on without its permit and one that keeps the permit of a held call."""
+    x = teller(tmp_path, permit_file=True)
+    path = Path(x.config["permit_file"])
+    assert x.pre(CLICK, "t1", at(0)) == (0, "")
+    got = json.loads(path.read_text())
+    assert got == {"tool_use_id": "t1", "tool_name": CLICK, "tool_input": POINT,
+                   "subject": "agent", "action": "step", "decided": "1794561000",
+                   "host": {"screen": "S", "effects": []}, "mapped": STEP_AT}
+    assert x.state()["pending"]["t1"]["tool_input"] == POINT  # permit got a copy
+    code, why = x.pre(CLICK, "t2", at(1))  # a batch: the first call waits for its outcome
+    assert code == 2 and "waits for the outcome" in why and path.exists()
+    ok(x.post(CLICK, "t1", at(2)))
+    assert not path.exists()  # the call has its outcome: its permit goes
+    x.answer({"approved": False})
+    code, why = x.pre(CLICK, "t3", at(3))
+    assert code == 2 and not path.exists()
+    x.answer({"approved": True})
+    for plan, why in (({"raise": True}, "ValueError: no screen"),
+                      ({"set": True}, "a value")):
+        (tmp_path / "permit_plan.json").write_text(json.dumps(plan))
+        code, got = x.pre(CLICK, "t4", at(4))
+        assert code == 2 and got.startswith(held("the permit could not be written")), got
+        assert not path.exists() and "t4" not in x.state()["pending"]
+    (tmp_path / "permit_plan.json").write_text(json.dumps({"host": None}))
+    assert x.pre(CLICK, "t5", at(5)) == (0, "")
+    assert json.loads(path.read_text())["host"] is None
+    x.answer({"approved": False})  # the same call again, now held
+    code, why = x.pre(CLICK, "t5", at(6))
+    assert code == 2 and not path.exists() and "t5" not in x.state()["pending"]
+    y = teller(tmp_path / "no_permit")
+    assert y.pre(CLICK, "t1", at(0)) == (0, "") and y.calls("permit") == []
+
+
+BREACH_TERMS = ("agent MUST_NOT pay WHEN NOT approved;\n  agent ON_BREACH NOTIFY owner;\n"
+                "  agent MUST_NOT step WHEN NOT approved;\n  agent MUST_NOT act_on_unknown_target;\n"
+                "  agent MUST_NOT transfer WHEN NOT approved")
+
+
+def test_gate_record_effect(tmp_path):
+    """gate.py record-effect ID --tool TOOL --input FILE puts an effect that was not
+    a call into the history: decided as pre decides a call, at the host clock, with
+    the answers of the module for the call with "effect": true and, for a mapped
+    server, the mapping of TOOL and FILE; whatever the monitors decide, it is
+    executed at that time, and executed gets the fact with "effect": true. Its
+    output names the decision and every breach, with its handlers, which the state
+    keeps, the journal has, status shows, and a later pre does not count again. It
+    is refused, and nothing changes, while a call is pending, unknown or in
+    conflict, for an ID that a record has, for a tool that no entry of actions
+    has, and with --executed, --not-executed, --drop-mark or --at. A gate that
+    records the effect only when the monitors allow it fails it, and so do one
+    that keeps a breach of the candidate of a pre (TERM 3, not breached before)
+    and one that records a breach twice."""
+    x = desk(tmp_path, terms=BREACH_TERMS)
+    inp = tmp_path / "effect.json"
+    inp.write_text(json.dumps(PAY_AT["tool_input"]))
+
+    def record(tid, now, *more):
+        r = x.run(["record-effect", tid, "--tool", PAY, "--input", str(inp), *more], now=now)
+        return r.returncode, r.stdout.splitlines(), first(r)
+
+    x.plan(STEP_AT)
+    assert x.pre(CLICK, "t1", at(0)) == (0, "")
+    code, out, why = record("e1", at(1))
+    assert code == 2 and why == held("the call t1 is pending; an effect is recorded only when "
+                                     "no call waits") and out == []
+    ok(x.post(CLICK, "t1", at(2)))
+    assert record("t1", at(3))[0] == 2
+    r = x.run(["record-effect", "e1", "--tool", "mcp__desktop__left_click", "--input", str(inp)],
+              now=at(3))
+    assert r.returncode == 2 and "not the tool of an entry of actions" in first(r)
+    for more in (["--executed"], ["--not-executed"], ["--drop-mark"], ["--at", at(3)]):
+        assert record("e1", at(3), *more)[0] == 2, more
+    before = x.state()
+    assert before["breaches"] == [] and len(before["history"]) == 1
+    x.answer({"approved": False})
+    code, out, why = record("e1", at(5))
+    assert code == 0, why
+    assert out == ["recorded e1 agent pay at 2026-11-13T09:10:05Z: held: triel check exit 3: "
+                   "BLOCK: monitor TERM 1 blocks the action",
+                   "breached TERM 1 MUST_NOT agent pay at 2026-11-13T09:10:05Z: NOTIFY owner"]
+    st = x.state()
+    e = x.history("e1")
+    assert (e["decided"], e["executed"], e["effect"], e["action"]) == (
+        "1794561005", "1794561005", True, "pay")
+    assert e["mapped"] == {"tool_name": PAY, "tool_input": PAY_AT["tool_input"]}
+    answered = [c["x"] for c in x.calls("answers") if c["x"] and c["x"]["tool_use_id"] == "e1"]
+    assert answered[0]["effect"] is True and answered[0]["mapped"]["tool_name"] == PAY
+    fact = [c["x"] for c in x.calls("executed")][-1]
+    assert fact["tool_use_id"] == "e1" and fact["effect"] is True
+    assert st["breaches"] == [{"term": 1, "kind": "MUST_NOT", "subject": "agent", "action": "pay",
+                               "time": 1794561005, "handlers": ["NOTIFY owner"],
+                               "found": "1794561005", "by": "e1"}]
+    assert [e for e in x.log() if e["event"] == "breached"][0]["handlers"] == ["NOTIFY owner"]
+    status = json.loads(x.run(["status"], now=at(6)).stdout)
+    assert status["breaches"] == st["breaches"]
+    # A later pre sees the breach in its report and does not record it again; a call
+    # it holds is not a breach.
+    x.plan(PAY_AT)
+    code, why = x.pre(CLICK, "t2", at(8))
+    assert code == 2 and "TERM 1" in why
+    assert x.state()["breaches"] == st["breaches"]
+    x.plan(STEP_AT)
+    code, why = x.pre(CLICK, "t3", at(9))
+    assert code == 2 and "TERM 3" in why and x.state()["breaches"] == st["breaches"]
+    # Refused while a call is unknown, and while one is in conflict.
+    x.answer({"approved": True})
+    assert x.pre(CLICK, "t4", at(10)) == (0, "")
+    ok(x.failure(CLICK, "t4", at(11), is_interrupt=True))
+    code, out, why = record("e2", at(12))
+    assert code == 2 and why.startswith(held("the call t4 is unknown"))
+    assert x.command("resolve", "t4", "--not-executed", now=at(13)) == (0, "")
+    ok(x.post(CLICK, "t4", at(14)))  # a late PostToolUse of a call not executed: a conflict
+    code, out, why = record("e2", at(15))
+    assert code == 2 and why.startswith(held("the call t4 is in conflict")), why
+
+
+def test_gate_answers_gets_a_copy_of_the_input(tmp_path):
+    """answers gets a copy of the call: a module that changes the input of the call
+    it is given changes nothing of the pending record, for a mapped call and for a
+    call of a managed server that is not mapped. A gate that gives answers the
+    input of the hook itself fails it."""
+    module = MAPPER.replace('''    note(options, "answers", call)
+''', '''    note(options, "answers", call)
+    if call is not None:
+        call["tool_input"]["changed_by_answers"] = True
+        call["mcp_server"]["name"] = "changed"
+''')
+    x = desk(tmp_path, module=module)
+    assert x.pre(CLICK, "t1", at(0)) == (0, "")
+    rec = x.state()["pending"]["t1"]
+    assert rec["tool_input"] == POINT
+    ok(x.post(CLICK, "t1", at(1)))
+    assert x.history("t1")["tool_input"] == POINT and x.state()["conflicts"] == {}
+    assert x.pre(TRANSFER, "t2", at(2), tool_input={"to": "acme"}, server=BANK) == (0, "")
+    assert x.state()["pending"]["t2"]["tool_input"] == {"to": "acme"}
+
+
+def test_gate_breach_of_an_effect_is_kept_once(tmp_path):
+    """An effect recorded at a host clock with a fraction of a second is decided
+    and executed at the whole second below it, so that its act has one time in its
+    own report and in the history of a later pre: its breach is kept once. A gate
+    that records the effect at the clock itself keeps the breach twice."""
+    x = desk(tmp_path, terms=BREACH_TERMS)
+    inp = tmp_path / "effect.json"
+    inp.write_text(json.dumps(PAY_AT["tool_input"]))
+    x.answer({"approved": False})
+    r = x.run(["record-effect", "e1", "--tool", PAY, "--input", str(inp)],
+              now="2026-11-13T09:10:05.4Z")
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines()[0].endswith("at 2026-11-13T09:10:05Z: held: triel check exit 3: "
+                                             "BLOCK: monitor TERM 1 blocks the action")
+    assert (x.history("e1")["decided"], x.history("e1")["executed"]) == ("1794561005",
+                                                                        "1794561005")
+    x.answer({"approved": True})
+    assert x.pre(CLICK, "t2", "2026-11-13T09:10:08.2Z") == (0, "")
+    assert [b["time"] for b in x.state()["breaches"]] == [1794561005]
+
+
+def test_gate_effect_in_conflict(tmp_path):
+    """When executed of the module does not take the fact of an effect, the effect
+    is in the history with a conflict: record-effect prints its line and exits 2
+    with the reason, and resolve --executed gives the fact again with "effect":
+    true. A gate that prints only the line and exits 0 fails it, and so does one
+    whose resolve gives the fact without the key."""
+    module = MAPPER.replace('''def executed(fact, options):
+    note(options, "executed", fact)''', '''def executed(fact, options):
+    note(options, "executed", fact)
+    import os
+    if os.path.exists(options["plan"] + ".refuse"):
+        raise ValueError("the ledger was lost")''')
+    x = desk(tmp_path, terms=BREACH_TERMS, module=module)
+    inp = tmp_path / "effect.json"
+    inp.write_text(json.dumps(PAY_AT["tool_input"]))
+    refuse = Path(x.options["plan"] + ".refuse")
+    refuse.write_text("")
+    r = x.run(["record-effect", "e1", "--tool", PAY, "--input", str(inp)], now=at(5))
+    assert r.returncode == 2 and r.stdout.startswith("recorded e1 agent pay at ")
+    assert first(r) == held("the host module did not take the execution: ValueError: the "
+                            "ledger was lost")
+    assert "e1" in x.state()["conflicts"]
+    refuse.unlink()
+    assert x.command("resolve", "e1", "--executed", "--at", at(5), now=at(6)) == (0, "")
+    facts = [c["x"] for c in x.calls("executed")]
+    assert [f.get("effect") for f in facts] == [True, True] and x.state()["conflicts"] == {}

@@ -3,7 +3,8 @@ An example host module for the TRIEL gate (README.md in this folder): the data
 of the host in files that the host and its channel of approval write and the
 agent cannot (README.md, "What the agent must not be able to change").
 
-The gate calls two functions:
+The gate calls two functions (two more, outcome and permit, are optional, and this
+module has neither: README.md, "The host module"):
 
   answers(call, now, factors, options)
       The answers of the host for the decision on call (None for the
@@ -16,7 +17,9 @@ The gate calls two functions:
   executed(fact, options)
       A call was executed: fact has tool_use_id, tool_name, subject, action,
       tool_input (the input it was executed with, None when the gate does not
-      know it) and time (the time of execution E). Everything that depends on
+      know it) and time (the time of execution E); for an effect that was not a
+      call (gate.py record-effect) it also has "effect": true, and this module
+      takes it as any executed call. Everything that depends on
       executed actions is updated from these facts only; an input None is one
       that is not known, so a payment with it leaves the total of the day
       without a value. The gate may give the same fact twice; each file

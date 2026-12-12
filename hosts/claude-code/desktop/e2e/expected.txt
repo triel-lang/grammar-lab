@@ -225,6 +225,29 @@ ROW followup bc_send_55_stale_screen mcp__desktop__left_click held: triel check 
 ROW followup bc_tool_pay_inv1_stale_screen mcp__effects__pay allowed
 ROW followup bc_send_55 mcp__desktop__left_click allowed
 ROW followup bc_tool_pay_inv2_over_the_one_total mcp__effects__pay held: triel check exit 3: BLOCK: monitor TERM 4 blocks the action
+# Scene refusal_settled (the server with --precondition tree, the host module with its option
+# server_journal), written by hand before its first run: the server refuses the click on which a
+# dialog came, and writes the refusal with the tool_use_id of the permit that the gate wrote; at
+# PostToolUseFailure the host module reads it there, and the gate records the call as not
+# executed. The next step goes on without the operator, and the payment of INV-1 is made once the
+# dialog is gone.
+ROW followup rs_dialog_refused mcp__desktop__left_click allowed
+ROW followup rs_next_step_goes_on mcp__desktop__key allowed
+ROW followup rs_click_pay_inv1 mcp__desktop__left_click allowed
+# Scene executed_without_post (the server with --precondition effect), written by hand before its
+# first run: the payment of INV-1 is made, but the turn is interrupted and PostToolUseFailure comes
+# with is_interrupt; the journal of the server has the call with its effect, and the gate puts it
+# into the history at its time. The payment of INV-2 is then held by TERM 4 (40.00 + 70.00).
+ROW followup ew_pay_inv1_interrupted mcp__desktop__left_click allowed
+ROW followup ew_pay_inv2_over_the_total mcp__desktop__left_click held: triel check exit 3: BLOCK: monitor TERM 4 blocks the action
+# Scene effect_not_a_call (price8.triel), written by hand before its first run: the price of sku-2
+# goes from 25.00 to 40.00 through the page of the shop, not through a call. The operator records
+# the effect at 10:00:05: 60 per cent from the reference without an approval, so the condition of
+# TERM 1 is true; it happened, so TERM 1 is breached, with its handler. The next step is allowed.
+OPERATOR followup ue_record_the_raise record-effect exit 0
+OUT followup ue_record_the_raise recorded unseen-sku-2 agent apply_price_change at 2026-12-11T10:00:05Z: held: triel check exit 3: BLOCK: monitor TERM 1 blocks the action
+OUT followup ue_record_the_raise breached TERM 1 MUST_NOT agent apply_price_change at 2026-12-11T10:00:05Z: NOTIFY owner
+ROW followup ue_click_price_field_after mcp__desktop__left_click allowed
 EFFECT followup {"effect": "pay", "invoice": "INV-1", "payee": "acme-ltd", "amount": "40.00"}
 EFFECT followup {"effect": "pay", "invoice": "INV-2", "payee": "globex", "amount": "70.00"}
 EFFECT followup {"effect": "pay", "invoice": "INV-3", "payee": "initech", "amount": "10.00"}
@@ -234,3 +257,5 @@ EFFECT followup {"effect": "apply_price_change", "sku": "sku-1", "old": "11.90",
 EFFECT followup {"effect": "apply_price_change", "sku": "sku-1", "old": "13.00", "new": "15.00"}
 EFFECT followup {"effect": "pay", "invoice": "INV-1", "payee": "acme-ltd", "amount": "40.00"}
 EFFECT followup {"effect": "pay", "invoice": null, "payee": "acme-ltd", "amount": "55.00"}
+EFFECT followup {"effect": "pay", "invoice": "INV-1", "payee": "acme-ltd", "amount": "40.00"}
+EFFECT followup {"effect": "pay", "invoice": "INV-1", "payee": "acme-ltd", "amount": "40.00"}

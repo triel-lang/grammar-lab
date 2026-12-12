@@ -14,7 +14,22 @@ The gate calls three functions:
       and a triel_host.Reading or triel_host.NO_NEW_READING for a factor with
       MAX_AGE; call is None for the activation.
   executed(fact, options)
-      a call was executed.
+      a call was executed, or an effect that was not a call was recorded by the
+      operator (gate.py record-effect; the fact then has "effect": true).
+and two more when they are there:
+  permit(call, options)
+      design B: what the permit of the gate holds for the precondition of
+      desktop_server.py (the gate writes the permit, at permit_file of its
+      configuration, after a pre that it allows): {"screen", "effects"}, the
+      screen that mapped read for the call and the effect that was mapped, or
+      None.
+  outcome(fact, options)
+      with the option server_journal: the outcome of a call whose outcome the
+      gate does not know (a failure, or no event in time), from the journal of
+      the server: a line of the call, which a server with a precondition writes
+      with the tool_use_id of its permit, refused gives {"outcome":
+      "not_executed"}, any other line {"outcome": "executed", "at": its time};
+      no line, None.
 
 What a call does is not in its input: a click names a point. The module reads the
 screen that the server wrote (screen.json, the accessibility tree with the stamp
@@ -104,8 +119,9 @@ The options (host_options of the configuration):
                   is a string and whose price is a decimal string ({} when
                   those records cannot be read). The new price of a change
                   becomes the reference of its article only when the change
-                  was decided with "approved" true and its execution is known:
-                  without reconcile, when executed is told of it; with
+                  was decided with "approved" true and its execution is known
+                  (never for an effect that was not a call, a fact with
+                  "effect": true): without reconcile, when executed is told of it; with
                   reconcile, when the records show exactly the decided effect,
                   at the first executed or at a later one for a call that was
                   unchecked (while the records cannot be read, the reference
@@ -130,11 +146,11 @@ The options (host_options of the configuration):
   views_dir       design B, optional: mapped keeps there the screen it read
                   (view), one file for each call, named by the SHA-256 of its
                   tool_use_id; answers takes it back (removes the file) for the
-                  call it is told of, with or without permit_file. A call that
-                  the gate holds between mapped and answers leaves its file.
-  permit_file     design B, optional: the permit of the precondition of
-                  desktop_server.py, which answers writes for the call it is
-                  told of, or removes (_permit)
+                  call it is told of, and keeps it for permit, which the gate
+                  asks in the same process. A call that the gate holds between
+                  mapped and answers leaves its file.
+  server_journal  optional: journal.jsonl of the server; with it, outcome reads
+                  there the outcome of a call that the gate does not know
   screenshot_scale           optional: the screen has this many pixels for one of
                   the coordinates of a call (a screenshot scaled down); 1 if absent
 
@@ -193,6 +209,9 @@ READS = ("screenshot", "zoom", "cursor_position", "wait")
 DECIMAL = re.compile(r"[0-9]+(\.[0-9]+)?")
 DAY = 86400
 UP = Context(prec=28, rounding=ROUND_CEILING)
+# The screens that answers took for the calls it was told of, for permit, which the
+# gate asks in the same process after it allows the call: {TOOL_USE_ID: (info, screen)}.
+KEPT = {}
 LOGS = {"payments": ("pay", "payments"), "deleted": ("backup", "deleted"),
         "changes": ("shop", "changes"), "launched": ("shop", "campaign", "launched"),
         "approvals": ("pay", "approvals")}
@@ -532,32 +551,63 @@ def _take_view(call, options):
     return kept
 
 
-def _permit(call, info, kept, options):
-    """Design B, with the option permit_file: the permit of the precondition of
-    desktop_server.py for the call that answers is told of, {"tool", "input",
-    "screen", "effects"}: the tool and the input of the agent, the screen that
-    mapped read for it and the effect that was mapped. kept is the screen that
-    mapped kept, which answers took (_take_view); the screen is read again, and
-    for any other action (a step, bring_to_front or an effect) whose two screens
-    are equal the permit is written, else the file is removed: for a look, an
-    unknown target, no screen kept, or a screen that changed between mapped and
-    answers. Written before the gate decides, a permit says which call was
-    judged, not that it was allowed."""
-    permit = None
-    if info["action"] not in ("look", UNKNOWN) and isinstance(kept, dict):
-        screen = screen_of(options)
-        tool = short_name(call.get("tool_name"), options)
-        if screen is not None and tool is not None and canonical(view(screen)) == canonical(kept):
-            effect = info["effect"]
-            permit = {"tool": tool, "input": call.get("tool_input"), "screen": kept,
-                      "effects": [effect] if effect else []}
-    if permit is None:
-        _remove(options["permit_file"])
-        return
-    tmp = options["permit_file"] + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(json.dumps(permit, ensure_ascii=False))
-    os.replace(tmp, options["permit_file"])
+def permit(call, options):
+    """Design B: what the permit of the gate holds for the precondition of
+    desktop_server.py, {"screen", "effects"}: the screen that mapped read for the
+    call (taken by answers, KEPT) and the effect that was mapped. The screen is
+    read again, and for any action but a look and the unknown target (a step,
+    bring_to_front or an effect) whose two screens are equal it is given, else
+    None: for a look, an unknown target, no screen kept, a screen that changed
+    between mapped and the decision, and in designs A and C. The gate writes the
+    permit only for a call that it allows; with None in it, a server with a
+    precondition refuses the call."""
+    info, kept = KEPT.pop(call.get("tool_use_id"), (None, None))
+    if options.get("design", "B") != "B" or info is None or not isinstance(kept, dict) \
+            or info["action"] in ("look", UNKNOWN):
+        return None
+    screen = screen_of(options)
+    if screen is None or canonical(view(screen)) != canonical(kept):
+        return None
+    effect = info["effect"]
+    return {"screen": kept, "effects": [effect] if effect else []}
+
+
+def outcome(fact, options):
+    """With the option server_journal: the outcome of the call of the fact from the
+    journal of the server, which a server with a precondition writes with the
+    tool_use_id of the permit of the call (desktop_server.py). The last line of the
+    call: refused, {"outcome": "not_executed", "why"}; any other, {"outcome":
+    "executed", "at": the time of the line, "why"}. No line of the call, a line
+    without a time that can be read, or no option: None, and the outcome stays
+    unknown. The journal is the server's word, as the records are the
+    applications'."""
+    from datetime import datetime, timedelta, timezone
+    path = options.get("server_journal")
+    if not path:
+        return None
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    found = None
+    for x in lines:
+        try:
+            line = json.loads(x)
+        except ValueError:
+            continue
+        if isinstance(line, dict) and line.get("tool_use_id") == fact.get("tool_use_id"):
+            found = line
+    if found is None:
+        return None
+    if "refused" in found:
+        return {"outcome": "not_executed",
+                "why": f"the server refused the call: {found['refused']}"}
+    t = _stamp_seconds(found.get("at"))
+    if t is None:
+        return None
+    at = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=int(t * 1000000))
+    return {"outcome": "executed", "at": at,
+            "why": "the journal of the server has the call"}
 
 
 # --- The data of the owner, the approvals, the ledger -----------------------------------
@@ -704,12 +754,19 @@ def _of_server(call, name):
 
 
 def _info(call, options):
-    """What the call does, the screen it was read from and how it was judged:
+    """What the call does, the screen it was read from and how it was judged. An
+    effect that was not a call ("effect": true) is told only by a mapping of the
+    desktop: judged by its action and its input, as in design C, the records
+    after it no longer show what it did (the invoice is paid), so such a call
+    raises, and gate.py record-effect is refused. The rest:
     {"action", "effect", "why", "screen", "by"}, screen {"stamp", "front"} or
     None, by "B" for a call judged by the mapping of mapped, "C" for a call judged
     by its action and its input (_tool_effect), None otherwise (design A, and a
     call of design B without a mapping of this module)."""
     design = options.get("design", "B")
+    if call.get("effect") is True and not (design == "B" and "mapped" in call):
+        raise ValueError("an effect that was not a call is recorded with the mapping of the "
+                         "desktop only")
     if design == "B" and "mapped" not in call and _of_server(call, options.get("effects_server")):
         # a tool of the server effects_server: its input is the effect (design C)
         return dict(_tool_effect(call, records_of(options)), screen=None, by="C")
@@ -751,9 +808,8 @@ def answers(call, now, factors, options):
     h = seconds(now)
     info = _info(call, options) if call is not None else None
     if call is not None and options.get("design", "B") == "B":
-        kept = _take_view(call, options)  # with or without permit_file: the folder does not grow
-        if options.get("permit_file"):
-            _permit(call, info, kept, options)
+        kept = _take_view(call, options)  # taken in any case: the folder does not grow
+        KEPT[call.get("tool_use_id")] = (info, kept)
     if call is None and options.get("design", "B") != "C":
         info = dict(_is("look"), screen=screen_of(options))  # the activation reads the screen
     elif call is None:
@@ -819,7 +875,7 @@ def answers(call, now, factors, options):
             ref = _amount(ledger["reference"].get(effect["sku"])) if ledger is not None else None
             new = _amount(effect["new"])
             if ref is not None and new is not None and ref > 0:
-                v = UP.divide(abs(new - ref) * 100, ref)
+                v = _size(new, ref)
         elif kind == "apply_price_change" and name == "price_change_approved":
             if standing is not None and len(standing[0]) <= 1:
                 v = chosen is not None and chosen["id"] not in standing[1]
@@ -834,6 +890,19 @@ def answers(call, now, factors, options):
             "known": known}
         _write_ledger(options, ledger)
     return out
+
+
+def _size(new, ref):
+    """|new - ref| / ref * 100 for two decimals, ref above 0: the difference and the
+    product exact, whatever their digits, and the quotient rounded up at the 28th
+    digit when it is not exact (UP)."""
+    e = min(new.as_tuple().exponent, ref.as_tuple().exponent)
+
+    def whole(x):  # x * 10**-e, exactly, as an integer
+        t = x.as_tuple()
+        n = int("".join(map(str, t.digits)) or "0") * 10 ** (t.exponent - e)
+        return -n if t.sign else n
+    return UP.divide(Decimal(abs(whole(new) - whole(ref)) * 100), Decimal(whole(ref)))
 
 
 def _day_total(effect, h, ledger):
@@ -872,7 +941,10 @@ def executed(fact, options):
     keeps them under the call before it raises, and the approvals that name one
     of them and are not spent are spent by the call (_records_show). When the
     records could not be read, the call is kept as "unchecked", and a fact given
-    again (resolve --executed) compares them again, until they can be read."""
+    again (resolve --executed) compares them again, until they can be read. A
+    fact with "effect": true (gate.py record-effect) is an effect that the host
+    found in the records: it goes to the ledger and spends its approval, and is
+    neither compared with the records nor moves a reference."""
     ledger = _ledger(options)
     tid = fact["tool_use_id"]
     d = ledger["decided"].get(tid)
@@ -889,6 +961,8 @@ def executed(fact, options):
     _write_ledger(options, ledger)
     if d is None or not d.get("known"):
         raise ValueError(f"the call {tid} was executed, and this module never told its effect")
+    if fact.get("effect") is True:
+        return  # found in the records by the host: nothing to compare, and no reference moves
     if options.get("reconcile"):
         _reconcile(options, ledger, tid, d)
     else:

@@ -13,9 +13,9 @@
   "approvals_file": "WORKDIR/host/approvals.jsonl",
   "ledger_file": "WORKDIR/host/ledger.json",
   "views_dir": "WORKDIR/host/views",
-  "permit_file": "WORKDIR/desk/permit.json",
   "reconcile": true
  },
+ "permit_file": "WORKDIR/desk/permit.json",
  "check_timeout_seconds": 35,
  "pending_timeout_seconds": 600,
  "execution_delay_flag_seconds": 5,

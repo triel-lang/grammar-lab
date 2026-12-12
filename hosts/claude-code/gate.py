@@ -15,6 +15,9 @@ Commands of the operator, never available to the agent:
   resolve ID --executed --at TIME          the call ID was executed at TIME
   resolve ID --not-executed                the call ID was not executed
   resolve ID --drop-mark                   remove the marks of the call ID, nothing else
+  record-effect ID --tool TOOL --input FILE
+                                           an effect that was not a call, found by the
+                                           host in the records, into the history
   status                                   print the state of the mandate
 --now TIME fixes the host clock (ISO-8601 UTC, a fraction of a second allowed);
 without it the clock of the system is read: by pre and activate once they hold
@@ -37,9 +40,18 @@ A call of a mapped server (the key mapped_servers of the configuration) is
 decided as the action of the entry of actions that the host module maps it to:
 pre asks mapped(call, options) of the module once, the mapping is kept with
 the record of the call, and answers and executed get it under the key mapped,
-beside the call of the agent. post, failure and denied never ask the module;
+beside the call of the agent. post, failure and denied never ask mapped;
 they record every event of such a call, under the kept mapping, and ignore none
 (README.md, "Mapped servers").
+
+A call whose outcome is unknown after a failure, or after no event in time, is
+told by outcome(fact, options) of the host module when it has that function: at
+the failure and at every later pre (README.md, "The outcome of a call"). With the
+key permit_file, pre writes the permit of a call it allows, with what permit(call,
+options) of the module gives, before its pending record (README.md, "The permit").
+record-effect puts an effect that was not a call into the history, and the
+breaches of the reports go into the state and the journal (README.md, "Effects
+that were not calls").
 
 An event after a call (post, failure, denied) of a managed server creates its
 mark, state_dir/unrecorded/<sha256 of the tool_use_id>.<post|failure|denied>,
@@ -73,7 +85,7 @@ HOLD = 2
 # a scope the agent may be able to write (user, project, local, dynamic, plugin,
 # claudeai, agent) or a server registered by an application (sdk).
 UNWRITABLE_SOURCES = ("managed", "enterprise")
-COMMANDS = ("pre", "post", "failure", "denied", "activate", "resolve", "status")
+COMMANDS = ("pre", "post", "failure", "denied", "activate", "resolve", "record-effect", "status")
 HOOKS = ("pre", "post", "failure", "denied")
 # The events after a call, by the command of their hook, which ends the name of their mark.
 EVENTS = {"post": "PostToolUse", "failure": "PostToolUseFailure", "denied": "PermissionDenied"}
@@ -87,7 +99,7 @@ CONFIG_KEYS = {"repo", "evaluator", "spec", "state_dir", "host_module", "host_op
                "check_timeout_seconds", "pending_timeout_seconds",
                "execution_delay_flag_seconds", "managed_servers", "allowed_tools", "actions"}
 # The keys that a configuration may have and need not have.
-OPTIONAL_CONFIG_KEYS = {"mapped_servers"}
+OPTIONAL_CONFIG_KEYS = {"mapped_servers", "permit_file"}
 # The keys of an entry of mapped_servers.
 MAPPED_SERVER_KEYS = ("name", "unknown_tool")
 PATH_KEYS = ("repo", "evaluator", "spec", "state_dir", "host_module")
@@ -195,6 +207,7 @@ def run(argv, ctx) -> int:
     ap.add_argument("--drop-mark", action="store_true")
     ap.add_argument("--at")
     ap.add_argument("--input")
+    ap.add_argument("--tool")
     if argv == ["-h"] or argv == ["--help"]:
         # Help only as the only argument: with any other, argparse's help would exit 0 and
         # let the call of a hook go on. A help that cannot be written is a failure: 2.
@@ -231,6 +244,8 @@ def run(argv, ctx) -> int:
         return activate(cfg, now)
     if args.command == "resolve":
         return resolve(cfg, args, h)
+    if args.command == "record-effect":
+        return record_effect(cfg, args, now)
     return status(cfg, h)
 
 
@@ -277,6 +292,9 @@ def config_errors(cfg):
             errors.append(f"{k}: not a positive number")
     if not isinstance(cfg["host_options"], dict):
         errors.append("host_options: not a JSON object")
+    if "permit_file" in cfg and not (isinstance(cfg["permit_file"], str)
+                                     and os.path.isabs(cfg["permit_file"])):
+        errors.append(f"permit_file: the path {cfg['permit_file']!r} is not absolute")
 
     def entries(key, fields, optional=()):
         xs = cfg[key]
@@ -887,7 +905,12 @@ class quiet:
 
 def empty_state():
     return {"version": 1, "activation": None, "history": [], "readings": {}, "pending": {},
-            "unknown": {}, "not_executed": {}, "conflicts": {}, "cache": None}
+            "unknown": {}, "not_executed": {}, "conflicts": {}, "cache": None, "breaches": []}
+
+
+# A state written before the gate kept the breaches has no key breaches; it is read
+# as a state with an empty list.
+OPTIONAL_STATE_KEYS = ("breaches",)
 
 
 def load_state(cfg):
@@ -902,13 +925,21 @@ def load_state(cfg):
     if not p.exists():
         return None
     st = json.loads(p.read_text(encoding="utf-8"))
-    keys = set(empty_state())
+    keys = set(empty_state()) - set(OPTIONAL_STATE_KEYS)
     if not (isinstance(st, dict)
-            and set(st) in (keys, keys | {"mapping"}, keys | {"mapping", "mapped_servers"})
+            and set(st) - set(OPTIONAL_STATE_KEYS) in (keys, keys | {"mapping"},
+                                                       keys | {"mapping", "mapped_servers"})
             and ("mapping" not in st or mapping_ok(st["mapping"]))
-            and ("mapped_servers" not in st or mapped_servers_ok(st["mapped_servers"]))):
+            and ("mapped_servers" not in st or mapped_servers_ok(st["mapped_servers"]))
+            and ("breaches" not in st or breaches_ok(st["breaches"]))):
         raise Held([f"the state {p} is not a state of the gate"])
+    st.setdefault("breaches", [])
     return st
+
+
+def breaches_ok(x) -> bool:
+    return isinstance(x, list) and all(
+        isinstance(e, dict) and set(e) == set(BREACH_KEYS) for e in x)
 
 
 def mapped_servers_ok(x) -> bool:
@@ -1021,6 +1052,7 @@ def expire(cfg, st, h):
             why = expired(cfg)
             st["unknown"][tid] = dict(p, why=why)
             later(h, event="unknown", tool_use_id=tid, tool_name=p["tool_name"], why=why)
+            forget_permit(cfg, tid)
 
 
 def expired(cfg):
@@ -1354,6 +1386,8 @@ def pre(cfg, hook, h, now) -> int:
             raise Held(reasons)
         try:
             expire(cfg, st, h)
+            settle_unknown(cfg, st, h)  # the host module may know the outcome by now
+            drop_permit(cfg, st)  # a permit stays only for a call that is pending
             differs = mapping_differs(cfg, st)
             if differs is not None:  # one mapping for one mandate
                 raise Held([mapping_reason(differs)])
@@ -1396,13 +1430,16 @@ def pre(cfg, hook, h, now) -> int:
                     written["args"] = call_arguments(
                         m, mapping["tool_input"] if mapping else hook.get("tool_input"))
                 history = history_arguments(cfg, factors, st["history"])
-            call = {"tool_use_id": tid, "tool_name": tool, "tool_input": hook.get("tool_input"),
-                    "subject": m["subject"], "action": m["action"], "mcp_server": hook["mcp_server"]}
-            if mapping:  # a copy: what the module does to it does not change what is kept
+            # Copies: what the module does to them does not change what is kept.
+            call = {"tool_use_id": tid, "tool_name": tool,
+                    "tool_input": json_copy(hook.get("tool_input")),
+                    "subject": m["subject"], "action": m["action"],
+                    "mcp_server": json_copy(hook["mcp_server"])}
+            if mapping:
                 call["mapped"] = json_copy(mapping)
+            mod = mod or host_module(cfg)
             with quiet():
-                answers = (mod or host_module(cfg)).answers(call, moment(h), factors,
-                                                            cfg["host_options"])
+                answers = mod.answers(json_copy(call), moment(h), factors, cfg["host_options"])
             h = now()  # after the answers: a reading stamped while they were made is not later
             trace, st["readings"], reasons, data = triel_host.decide(
                 factors, cfg["spec"], st["activation"], history, st["readings"], answers,
@@ -1414,11 +1451,15 @@ def pre(cfg, hook, h, now) -> int:
                                          cfg["spec"], str(trace_path), "--last", "--json",
                                          "--evaluator", cfg["evaluator"],
                                          "--core", str(state_dir(cfg) / "core.json")])
+            # Breaches before the tick of the decision are of the history, not of this call.
+            note_breaches(st, out, triel_host.decision_time(h), tid, h)
             reasons = judge(cfg, code, out, err, trace, pair)
             if reasons:
                 raise Held(reasons + [f"trace: {trace_path}"])
+            write_permit(cfg, mod, call, h)
         except Held as e:
             try:
+                drop_permit(cfg, st)  # a held call that had a record has none now
                 save_state(cfg, st)  # the lines of its update (unknown) come before held
             finally:
                 log(cfg, h, event="held", tool_use_id=tid, tool_name=tool, reasons=e.reasons,
@@ -1429,7 +1470,11 @@ def pre(cfg, hook, h, now) -> int:
                               "decided": triel_host.exact(h), "data": data}
         if mapping:
             st["pending"][tid]["mapped"] = mapping
-        save_state(cfg, st)  # the pending record, then the line of the journal, then exit 0
+        try:
+            save_state(cfg, st)  # the pending record, then the line of the journal, then exit 0
+        except BaseException:
+            remove_permit(cfg, quietly=True)  # no record of the call: no permit for it
+            raise
         if written:  # the arguments of the action as the trace has them
             written = {"args": trace["entries"][-1]["event"]["action"]["args"]}
         log(cfg, h, event="allowed", tool_use_id=tid, tool_name=tool, subject=m["subject"],
@@ -1443,6 +1488,240 @@ def json_copy(x):
     return json.loads(json.dumps(x))
 
 
+# --- The permit, the outcome told by the host module, the breaches ------------------
+
+def read_permit(cfg):
+    """The permit of permit_file, or None when there is none; a file that is not a
+    JSON object is a permit of no call ({})."""
+    import json
+    try:
+        x = json.loads(open(cfg["permit_file"], encoding="utf-8").read())
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return {}
+    return x if isinstance(x, dict) else {}
+
+
+def remove_permit(cfg, quietly=False):
+    import os
+    if "permit_file" not in cfg:
+        return
+    try:
+        os.unlink(cfg["permit_file"])
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        if not quietly:
+            raise Held([f"the permit {cfg['permit_file']} could not be removed: {described(e)}"])
+
+
+def drop_permit(cfg, st):
+    """With permit_file: remove the permit unless it names a call that is pending.
+    A permit is written for the call that pre allowed last; it goes when that call
+    leaves the pending calls (forget_permit), or here, at the next pre that reaches
+    the state, if it could not be removed then."""
+    if "permit_file" not in cfg:
+        return
+    x = read_permit(cfg)
+    if x is None or (isinstance(x.get("tool_use_id"), str) and x["tool_use_id"] in st["pending"]):
+        return
+    remove_permit(cfg)
+
+
+def forget_permit(cfg, tid):
+    """With permit_file: the call tid has left the pending calls (an outcome, or
+    unknown); its permit, if it is still there, goes. Done if it can be: a permit
+    that cannot be removed goes at the next pre, which removes every permit of a
+    call that is not pending."""
+    if "permit_file" not in cfg:
+        return
+    x = read_permit(cfg)
+    if x is not None and x.get("tool_use_id") == tid:
+        remove_permit(cfg, quietly=True)
+
+
+def write_permit(cfg, mod, call, h):
+    """With permit_file: the permit of the call that pre allows, written whole
+    before its pending record: the call, its action, the time of the decision, the
+    mapping, and under "host" what permit(call, options) of the host module gives
+    (a JSON value), or null without that function. A permit that cannot be made or
+    written holds the call, and no file is left."""
+    import json
+    import os
+    import triel_host
+    if "permit_file" not in cfg:
+        return
+    host = None
+    f = getattr(mod, "permit", None)
+    try:
+        if callable(f):
+            with quiet():
+                host = f(json_copy(call), cfg["host_options"])
+        permit = {"tool_use_id": call["tool_use_id"], "tool_name": call["tool_name"],
+                  "tool_input": call["tool_input"], "subject": call["subject"],
+                  "action": call["action"], "decided": triel_host.exact(h), "host": host}
+        if "mapped" in call:
+            permit["mapped"] = call["mapped"]
+        bad = unwritable(host, "host")
+        if bad:
+            raise ValueError(input_reason(bad).replace("the input of the call", "the permit"))
+        data = json.dumps(permit, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        tmp = cfg["permit_file"] + ".tmp"
+        with open(tmp, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, cfg["permit_file"])
+    except Exception as e:  # noqa: B902 - no permit: the call does not go on
+        remove_permit(cfg, quietly=True)
+        try:
+            os.unlink(cfg["permit_file"] + ".tmp")
+        except OSError:
+            pass
+        raise Held([f"the permit could not be written: {described(e) or type(e).__name__}"]) \
+            from None
+
+
+# The reasons of an unknown outcome on which the host module is asked: a failure that
+# does not say whether the call did anything, and no event within the time.
+def asked_why(cfg, why) -> bool:
+    return why in (WHY_INTERRUPT, WHY_NOT_ATOMIC) or why == expired(cfg)
+
+
+WHY_INTERRUPT = "PostToolUseFailure with is_interrupt"
+WHY_NOT_ATOMIC = "PostToolUseFailure of a tool that the configuration does not declare atomic"
+
+
+def settle_unknown(cfg, st, h, only=None):
+    """Ask outcome(fact, options) of the host module, when it has that function,
+    for every unknown call whose reason is a failure or no event in time (asked_why),
+    or only for the call only. A call that the module says was not executed is
+    recorded as not executed; one it says was executed at a time not earlier than
+    its decision and not later than h goes into the history at that time, and
+    executed of the module gets the fact. Any other answer, None, or an exception
+    leaves the call unknown; the journal says why for all but None."""
+    from datetime import datetime
+    from decimal import Decimal
+    import triel_host
+    ids = [t for t, x in st["unknown"].items()
+           if (only is None or t == only) and asked_why(cfg, x.get("why"))]
+    if not ids:
+        return
+    try:
+        mod = host_module(cfg)
+    except BaseException as e:  # noqa: B902 - the outcomes stay unknown, SystemExit included
+        for tid in ids:
+            later(h, event="outcome not taken", tool_use_id=tid,
+                  why=f"the host module could not be loaded: {described(e) or type(e).__name__}")
+        return
+    f = getattr(mod, "outcome", None)
+    if not callable(f):
+        return
+    for tid in ids:
+        rec = st["unknown"][tid]
+        fact = {"tool_use_id": tid, "tool_name": rec["tool_name"],
+                "tool_input": json_copy(rec["tool_input"]), "subject": rec["subject"],
+                "action": rec["action"], "decided": moment(Decimal(rec["decided"])),
+                "why": rec["why"]}
+        if "mapped" in rec:
+            fact["mapped"] = json_copy(rec["mapped"])
+        try:
+            with quiet():
+                ans = f(fact, cfg["host_options"])
+        except BaseException as e:  # noqa: B902 - the outcome stays unknown, SystemExit included
+            later(h, event="outcome not taken", tool_use_id=tid,
+                  why=f"the host module raised {described(e) or type(e).__name__}")
+            continue
+        if ans is None:
+            continue
+        kind = ans.get("outcome") if isinstance(ans, dict) else None
+        said = ans.get("why") if isinstance(ans, dict) else None
+        if said is not None and not (isinstance(said, str) and writable_text(said)):
+            kind = None  # a reason that is not a text: the answer is not taken
+        if kind == "not_executed" and set(ans) <= {"outcome", "why"}:
+            del st["unknown"][tid]
+            why = "the host module: " + (said or "the call was not executed")
+            x = {k: v for k, v in rec.items() if k not in ("why", "post_input")}
+            st["not_executed"][tid] = dict(x, why=why)
+            later(h, event="not executed", tool_use_id=tid, tool_name=rec["tool_name"], why=why)
+            continue
+        at = ans.get("at") if kind == "executed" and set(ans) <= {"outcome", "at", "why"} else None
+        if not (isinstance(at, datetime) and at.tzinfo is not None):
+            later(h, event="outcome not taken", tool_use_id=tid,
+                  why='the answer of outcome is not None, {"outcome": "not_executed"} or '
+                      '{"outcome": "executed", "at": an aware datetime}, with a "why" that '
+                      'is a text or none')
+            continue
+        delta = at - triel_host.EPOCH
+        e = (Decimal(delta.days) * 86400 + Decimal(delta.seconds)
+             + Decimal(delta.microseconds) / 1000000)
+        if not Decimal(rec["decided"]) <= e <= h:
+            later(h, event="outcome not taken", tool_use_id=tid,
+                  why=f"the time of execution {triel_host.exact(e)} that the host module gives is "
+                      "not between the decision and the host clock")
+            continue
+        del st["unknown"][tid]
+        later(h, event="executed by the host module", tool_use_id=tid,
+              tool_name=rec["tool_name"], why=said)
+        execute(cfg, st, tid, rec, e, rec["tool_input"], h)
+
+
+BREACH_KEYS = ("term", "kind", "subject", "action", "time", "handlers", "found", "by")
+
+
+def handler_text(a) -> str:
+    """A handler of a breach, as the report writes it."""
+    if not isinstance(a, dict):
+        return str(a)
+    if a.get("action") == "NOTIFY":
+        return f"NOTIFY {a.get('subject')}"
+    if a.get("undefined"):
+        return "PENALTY UNDEFINED"
+    if a.get("negative"):
+        return f"PENALTY NEGATIVE {a.get('amount')}"
+    return f"PENALTY {a.get('amount')}" + (" CAPPED" if a.get("capped") else "")
+
+
+def note_breaches(st, out, before, by, h):
+    """The breaches of the report out (triel check --json): every TERM line of a
+    MUST_NOT or a MUST without a fallback whose verdict is BREACHED, at a time
+    earlier than before (all, when before is None), that the state does not
+    have yet, with its handlers. Each new one goes into the state, with a line
+    breached in the journal of the update. Returns the new ones."""
+    import json
+    import triel_host
+    try:
+        objs = json.loads(out)
+    except (ValueError, TypeError, RecursionError):
+        return []
+    new = []
+    for o in objs if isinstance(objs, list) else []:
+        if not (isinstance(o, dict) and o.get("line") == "TERM"
+                and o.get("kind") in ("MUST", "MUST_NOT") and "fallback" not in o):
+            continue
+        v = o.get("status")
+        t = v.get("time") if isinstance(v, dict) and v.get("verdict") == "BREACHED" else None
+        if not isinstance(t, int) or isinstance(t, bool) or (before is not None and t >= before):
+            continue
+        if any(b["term"] == o.get("term") and b["time"] == t for b in st["breaches"] + new):
+            continue
+        b = {"term": o.get("term"), "kind": o["kind"], "subject": o.get("subject"),
+             "action": o.get("action"), "time": t,
+             "handlers": [handler_text(a) for a in v.get("actions") or []],
+             "found": triel_host.exact(h), "by": by}
+        new.append(b)
+        later(h, event="breached", **b)
+    st["breaches"].extend(new)
+    return new
+
+
+def breach_line(b) -> str:
+    import triel_host
+    return (f"breached TERM {b['term']} {b['kind']} {b['subject']} {b['action']} at "
+            f"{triel_host.iso(b['time'])}: " + (" ".join(b["handlers"]) or "no handler"))
+
+
 def judge(cfg, code, out, err, trace, pair):
     """The reasons to hold the call after triel check: those that judge of
     parser/triel_host.py returns, called with the timeout of the configuration."""
@@ -1454,7 +1733,7 @@ def judge(cfg, code, out, err, trace, pair):
 
 def after(cfg, hook, h, event) -> int:
     """Record the outcome of a call of a mapped tool of a managed server, or of
-    any call of a mapped server (never "ignored"; the host module is not asked).
+    any call of a mapped server (never "ignored"; mapped is not asked).
     The mark of the event is created before the wait for the lock and removed once
     the state with the event is written; an event that is not recorded leaves
     its mark and a line "EVENT not recorded" in the journal, if it can be
@@ -1537,6 +1816,8 @@ def record(cfg, st, hook, h, event, m, tid, tool, unknown=None):
     import triel_host
     expire(cfg, st, h)
     rec, where = find(st, tid)
+    if where == "pending":  # every event of a pending call ends its wait: its permit goes
+        forget_permit(cfg, tid)
     if unknown is not None and rec is not None:
         m = kept_entry(cfg, rec, unknown)
     if event == "post":
@@ -1592,9 +1873,10 @@ def record(cfg, st, hook, h, event, m, tid, tool, unknown=None):
             st["not_executed"][tid] = dict(rec, why=why)
             later(h, event="not executed", tool_use_id=tid, tool_name=rec["tool_name"], why=why)
         elif hook.get("is_interrupt") is True:
-            why = "PostToolUseFailure with is_interrupt"
+            why = WHY_INTERRUPT
             st["unknown"][tid] = dict(rec, why=why)
             later(h, event="unknown", tool_use_id=tid, tool_name=rec["tool_name"], why=why)
+            settle_unknown(cfg, st, h, only=tid)
         elif m["atomic"]:
             why = "PostToolUseFailure of a tool that the configuration declares atomic"
             st["not_executed"][tid] = dict(rec, why=why)
@@ -1602,9 +1884,10 @@ def record(cfg, st, hook, h, event, m, tid, tool, unknown=None):
             later(h, event="not executed", tool_use_id=tid, tool_name=rec["tool_name"],
                   why=why, error=error if writable_text(error) else None)
         else:
-            why = "PostToolUseFailure of a tool that the configuration does not declare atomic"
+            why = WHY_NOT_ATOMIC
             st["unknown"][tid] = dict(rec, why=why)
             later(h, event="unknown", tool_use_id=tid, tool_name=rec["tool_name"], why=why)
+            settle_unknown(cfg, st, h, only=tid)
     else:
         return {"event": f"{event} for a call that is not pending", "tool_use_id": tid,
                 "tool_name": tool, "recorded_as": where}
@@ -1625,6 +1908,8 @@ def execute(cfg, st, tid, rec, executed_at, tool_input, h):
                           "data": rec["data"], "tool_input": tool_input})
     if "mapped" in rec:  # the mapping of pre, kept beside the call of the agent
         st["history"][-1]["mapped"] = rec["mapped"]
+    if rec.get("effect") is True:  # an effect that was not a call (record-effect)
+        st["history"][-1]["effect"] = True
     t = triel_host.decision_time(decided)
     e = triel_host.execution_time(decided, executed_at)
     flag = e - t > cfg["execution_delay_flag_seconds"]
@@ -1634,6 +1919,8 @@ def execute(cfg, st, tid, rec, executed_at, tool_input, h):
             "action": rec["action"], "tool_input": tool_input, "time": moment(Decimal(e))}
     if "mapped" in rec:
         fact["mapped"] = json_copy(rec["mapped"])
+    if rec.get("effect") is True:
+        fact["effect"] = True
     try:
         with quiet():
             host_module(cfg).executed(fact, cfg["host_options"])
@@ -1687,6 +1974,8 @@ def resolve(cfg, args, h) -> int:
     from decimal import Decimal
     import triel_host
     tid = args.id
+    if args.tool is not None:
+        raise Held(["--tool TOOL goes with record-effect, and only with it"])
     if not tid or [args.executed, args.not_executed, args.drop_mark].count(True) != 1:
         raise Held(["resolve ID takes --executed --at TIME, --not-executed or --drop-mark"])
     if args.executed != (args.at is not None):
@@ -1746,6 +2035,7 @@ def resolve(cfg, args, h) -> int:
             return at
 
         def done():  # the state with the outcome, then the marks of the call go, then the journal
+            forget_permit(cfg, tid)
             if ks:
                 later(h, event="marks removed", tool_use_id=tid, marks=names)
             save_state(cfg, st, then=(lambda: remove_marks(ks)) if ks else None)
@@ -1771,6 +2061,8 @@ def resolve(cfg, args, h) -> int:
                     "time": moment(Decimal(e))}
             if "mapped" in x:
                 fact["mapped"] = json_copy(x["mapped"])
+            if x.get("effect") is True:  # an effect that was not a call (record-effect)
+                fact["effect"] = True
             try:
                 with quiet():
                     host_module(cfg).executed(fact, cfg["host_options"])
@@ -1827,6 +2119,115 @@ def resolve(cfg, args, h) -> int:
             st["not_executed"][tid] = dict(rec, why="resolve --not-executed")
             later(h, event="not executed", tool_use_id=tid, why="resolve --not-executed")
         done()
+    return 0
+
+
+def record_effect(cfg, args, now) -> int:
+    """An effect that was not a call of the agent, which the host found in the
+    records of an application, into the history (README.md, "Effects that were
+    not calls"). ID is a new tool_use_id; TOOL the tool of an entry of actions,
+    whose subject and action the effect has; FILE the input of that tool, a JSON
+    object (for a mapped server, the input of the mapping). The effect is decided
+    as pre decides a call, at the host clock and with the answers of the host
+    module, which gets the call with the key "effect": true; whatever the
+    monitors decide, it goes into the history, decided and executed at that time,
+    and executed of the module gets the fact. Refused, and nothing of the state
+    changes (the module may have noted the call, and the trace is kept), while
+    a call is pending, unknown or in conflict or a mark is there, for an ID that a
+    record has, and when the effect cannot be decided or the check fails. Prints
+    the line of the effect and one line for each breach of its report that the
+    state did not have yet; exits 2 after the state is written when the module
+    did not take the fact (a conflict)."""
+    from decimal import Decimal
+    from pathlib import Path
+    import triel_host
+    tid = args.id
+    if args.executed or args.not_executed or args.drop_mark or args.at is not None:
+        raise Held(["record-effect ID takes --tool TOOL and --input FILE, nothing else"])
+    if not tid or args.tool is None or args.input is None:
+        raise Held(["record-effect ID takes --tool TOOL and --input FILE"])
+    if not writable_text(tid):
+        raise Held(["the ID is not a string that the gate can write"])
+    given = operator_input(args.input)
+    entries = [a for a in cfg["actions"] if a["tool_name"] == args.tool]
+    if len(entries) != 1:
+        raise Held([f"{args.tool}: not the tool of an entry of actions"])
+    m = entries[0]
+    source = next(x["source"] for x in cfg["managed_servers"] if x["name"] == m["server"])
+    mapped = m["server"] in mapped_servers(cfg)
+    with locked(cfg):
+        # A whole second: the act of the effect is written at the same time in its own
+        # trace and in the history of every later decision, and a breach is kept once.
+        h = Decimal(triel_host.floor_s(now()))
+        st = load_state(cfg)
+        if st is None or st["activation"] is None:
+            raise Held(["the mandate has no activation: the operator runs gate.py activate"])
+        expire(cfg, st, h)
+        if mapping_differs(cfg, st) is not None or mapped_servers_differ(cfg, st):
+            raise Held(["the configuration does not have the mapping of the activation"])
+        ks = marks(cfg)
+        busy = (["a mark of an event that was not recorded is there"] if ks else []) + [
+            f"the call {next(iter(st[w]))} is {state}"
+            for w, state in (("pending", "pending"), ("unknown", "unknown"),
+                             ("conflicts", "in conflict")) if st[w]]
+        if busy:
+            raise Held([f"{busy[0]}; an effect is recorded only when no call waits"])
+        ids = set(st["pending"]) | set(st["unknown"]) | set(st["not_executed"]) | \
+            set(st["conflicts"]) | {x["tool_use_id"] for x in st["history"]}
+        if tid in ids:
+            raise Held([f"the ID {tid} is the ID of a record; an effect has a new ID"])
+        factors, actions = spec_info(cfg, st)
+        pair = next((a for a in actions if a["subject"] == m["subject"]
+                     and a["action"] == m["action"]), None)
+        history, written = st["history"], {}
+        if declaration(cfg) is not None:
+            if "args" in m:
+                written["args"] = call_arguments(m, given)
+            history = history_arguments(cfg, factors, st["history"])
+        call = {"tool_use_id": tid, "tool_name": args.tool, "tool_input": json_copy(given),
+                "subject": m["subject"], "action": m["action"],
+                "mcp_server": {"name": m["server"], "source": source}, "effect": True}
+        if mapped:
+            call["mapped"] = {"tool_name": args.tool, "tool_input": json_copy(given)}
+        mod = host_module(cfg)
+        with quiet():
+            answers = mod.answers(json_copy(call), moment(h), factors, cfg["host_options"])
+        trace, readings, reasons, data = triel_host.decide(
+            factors, cfg["spec"], st["activation"], history, st["readings"], answers,
+            m["subject"], m["action"], h, **written)
+        if reasons:
+            raise Held(["the effect cannot be decided"] + reasons)
+        trace_path = write_trace(cfg, tid, trace)
+        code, out, err = child(cfg, [str(Path(cfg["repo"]) / "parser" / "triel.py"), "check",
+                                     cfg["spec"], str(trace_path), "--last", "--json",
+                                     "--evaluator", cfg["evaluator"],
+                                     "--core", str(state_dir(cfg) / "core.json")])
+        if code not in (0, 3, 5):
+            raise Held([f"the check of the effect failed: exit {code}: "
+                        + ((err or "").strip().splitlines() or [""])[-1]])
+        held = judge(cfg, code, out, err, trace, pair)
+        decision = "allowed" if not held else "held: " + "; ".join(held)
+        st["readings"] = readings
+        new = note_breaches(st, out, None, tid, h)
+        later(h, event="effect recorded", tool_use_id=tid, tool_name=args.tool,
+              subject=m["subject"], action=m["action"], T=iso(triel_host.decision_time(h)),
+              decision=decision)
+        rec = {"tool_name": args.tool, "tool_input": given, "subject": m["subject"],
+               "action": m["action"], "decided": triel_host.exact(h), "data": data,
+               "effect": True}
+        if mapped:
+            rec["mapped"] = {"tool_name": args.tool, "tool_input": json_copy(given)}
+        execute(cfg, st, tid, rec, h, given, h)
+        save_state(cfg, st)
+    print(f"recorded {tid} {m['subject']} {m['action']} at "
+          f"{iso(triel_host.decision_time(h))}: {decision}")
+    for b in new:
+        print(breach_line(b))
+    sys.stdout.flush()
+    if tid in st["conflicts"]:  # the host module did not take the fact: every action is held
+        raise Held([st["conflicts"][tid]["why"],
+                    f"the effect {tid} is in the history with a conflict; every action is held "
+                    f"until the operator runs gate.py resolve {tid} --executed --at TIME"])
     return 0
 
 
@@ -1950,7 +2351,8 @@ def status(cfg, h) -> int:
                       "mapping": state_mapping(cfg, st),
                       "mapping_same": mapping_differs(cfg, st) is None,
                       "mapped_servers": st.get("mapped_servers", []),
-                      "mapped_servers_same": not mapped_servers_differ(cfg, st)},
+                      "mapped_servers_same": not mapped_servers_differ(cfg, st),
+                      "breaches": st["breaches"]},
                      ensure_ascii=False, indent=1))
     return 0
 
